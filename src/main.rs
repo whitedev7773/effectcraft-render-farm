@@ -422,7 +422,7 @@ impl App {
                 state.final_status = "호스트에 연결하는 중…".into();
             }
             self.running = true;
-            self.spawn_worker(config);
+            self.spawn_worker(config, None);
         }
     }
 
@@ -436,7 +436,7 @@ impl App {
         self.pending_start = None;
         match result {
             Ok(job) => {
-                self.job = Some(job);
+                self.job = Some(job.clone());
                 self.running = true;
                 let pending_config = self.pending_config.take();
                 if self.stop.load(Ordering::Relaxed) {
@@ -446,9 +446,7 @@ impl App {
                 {
                     let port = local.address.rsplit_once(':').map(|(_, port)| port).unwrap_or("9778");
                     local.address = format!("127.0.0.1:{port}");
-                    local.range_start = 0;
-                    local.range_end = 0;
-                    self.spawn_worker(local);
+                    self.spawn_worker(local, Some(job));
                 }
             }
             Err(e) => {
@@ -474,7 +472,7 @@ impl App {
         }
     }
 
-    fn spawn_worker(&self, config: Config) {
+    fn spawn_worker(&self, config: Config, local_job: Option<Job>) {
         let state = self.state.clone();
         let stop = self.stop.clone();
         let active = self.worker_active.clone();
@@ -483,8 +481,9 @@ impl App {
         thread::spawn(move || {
             let mut completed_session = false;
             loop {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| farm::run_worker(config.clone(), state.clone(), stop.clone())))
-                    .unwrap_or_else(|_| Err("클라이언트 작업 중 예상하지 못한 오류가 발생했습니다".into()));
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| farm::run_worker(config.clone(), state.clone(), stop.clone(), local_job.clone())))
+                        .unwrap_or_else(|_| Err("클라이언트 작업 중 예상하지 못한 오류가 발생했습니다".into()));
                 match result {
                     Ok(()) if reconnect && !stop.load(Ordering::Relaxed) && state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remote_queue => {
                         completed_session = true;
@@ -573,7 +572,8 @@ impl App {
         if self.stopping && self.pending_start.is_none() {
             let connected = farm::progress_snapshot(&self.state).2;
             let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let host_stopped = !self.settings.host || (!state.coordinator_active && (!state.assembly_started || state.final_result.is_some()));
+            let host_stopped = !self.settings.host
+                || (!state.coordinator_active && state.stream_window.is_none() && (!state.assembly_started || state.final_result.is_some()));
             drop(state);
             if connected == 0 && !self.worker_active.load(Ordering::Relaxed) && host_stopped {
                 self.running = false;

@@ -561,12 +561,25 @@ impl App {
                 let _ = tx.send(farm::render_preview(&config, frame));
             });
         } else {
-            let output = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).output.clone();
+            let (output, preview) = {
+                let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.output.clone(), state.latest_preview.as_ref().filter(|preview| preview.frame == frame).cloned())
+            };
             if !self.settings.host || output.as_os_str().is_empty() {
                 return Err("아직 저장된 프레임이 없습니다.".into());
             }
+            let video = self.job.as_ref().map(|job| (self.config(), job.start, job.rate));
             thread::spawn(move || {
-                let _ = tx.send(farm::preview_frame(&output, frame));
+                let result = if let Some((config, start, rate)) = video.filter(|(config, _, _)| config.final_video.is_file()) {
+                    crate::encoding::locate(&config.render.ffmpeg, &config.cli)
+                        .and_then(|ffmpeg| farm::preview_video(&ffmpeg, &config.final_video, frame, start, rate))
+                        .or_else(|error| preview.ok_or(error))
+                } else if let Some(preview) = preview {
+                    Ok(preview)
+                } else {
+                    farm::preview_frame(&output, frame)
+                };
+                let _ = tx.send(result);
             });
         }
         self.pending_preview = Some(rx);
@@ -1002,7 +1015,12 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(30));
             }
-            if condition(app) { Ok(()) } else { Err("Render Farm smoke test timed out".into()) }
+            if condition(app) {
+                Ok(())
+            } else {
+                let state = app.state.lock().map_err(|error| error.to_string())?;
+                Err(format!("Render Farm smoke test timed out ({})\n{}", state.final_status, state.messages.join("\n")))
+            }
         };
         wait(&mut app, |app| app.project_import.as_ref().is_some_and(|draft| draft.pending.is_none()))?;
         let draft = app.project_import.as_mut().ok_or("project import did not open")?;
@@ -1024,6 +1042,15 @@ mod tests {
             wait(&mut app, |app| app.running && !app.connected_render_workers().is_empty())?;
             app.begin_current_render();
             wait(&mut app, |app| app.settings.queue[0].status == queue::Status::Completed)?;
+            wait(&mut app, |app| !app.worker_active.load(Ordering::Relaxed))?;
+            {
+                let state = app.state.lock().map_err(|error| error.to_string())?;
+                let worker = state.worker_info.values().next().ok_or("local worker is missing")?;
+                assert!(worker.completed_frames > 0);
+                assert_eq!(worker.transferred_bytes, 0);
+                assert!(state.messages.iter().any(|message| message.contains("원본 프로젝트와 미디어를 직접 사용")));
+                assert!(!std::fs::read_dir(&state.output).map_err(|error| error.to_string())?.any(|entry| entry.is_ok_and(|entry| entry.path().is_dir())));
+            }
             app.inspect(app.preview_range().0, false)?;
             wait(&mut app, |app| app.pending_preview.is_none())?;
             let snapshot = app.desktop_snapshot(true, &media);

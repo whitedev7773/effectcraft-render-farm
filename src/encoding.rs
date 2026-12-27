@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_time::FrameRate;
 
@@ -79,7 +80,7 @@ pub fn rank_encoders(ffmpeg: &Path, video: &Video<'_>, scratch: &Path, mut repor
             if output.exists() {
                 std::fs::remove_file(&output).map_err(|e| e.to_string())?;
             }
-            let mut command = command(ffmpeg, &sample, encoder);
+            let mut command = command(ffmpeg, &sample, encoder, false);
             command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(std::fs::File::create(&errors).map_err(|e| e.to_string())?));
             let started = Instant::now();
             let mut child = command.spawn().map_err(|e| e.to_string())?;
@@ -127,23 +128,24 @@ pub struct Video<'a> {
     pub output: &'a Path,
 }
 
-fn command(ffmpeg: &Path, video: &Video<'_>, encoder: Encoder) -> Command {
+fn command(ffmpeg: &Path, video: &Video<'_>, encoder: Encoder, streamed: bool) -> Command {
     let mut command = Command::new(ffmpeg);
     configure_process(&mut command);
     let rate = format!("{}/{}", video.rate.num, video.rate.den);
-    // Escape literal percent signs in a user-selected folder, leaving only the frame placeholder.
-    let directory = video.directory.to_string_lossy().replace('%', "%%");
-    let pattern = PathBuf::from(directory).join("frame_%05d.png");
+    let threads = crate::resources::Resources::detect().threads(video.width, video.height).to_string();
     command
-        .args(["-hide_banner", "-nostdin", "-loglevel", "warning", "-y", "-progress", "pipe:1", "-nostats"])
+        .args(["-hide_banner", "-nostdin", "-loglevel", "warning", "-y", "-progress", "pipe:1", "-nostats", "-xerror"])
         .arg("-filter_threads")
-        .arg(crate::resources::Resources::detect().threads(video.width, video.height).to_string())
+        .arg(&threads)
         .arg("-framerate")
-        .arg(&rate)
-        .arg("-start_number")
-        .arg(video.start.to_string())
-        .arg("-i")
-        .arg(pattern);
+        .arg(&rate);
+    if streamed {
+        command.args(["-f", "image2pipe", "-c:v", "png", "-probesize", "32", "-analyzeduration", "1", "-threads", "2", "-i", "pipe:0"]);
+    } else {
+        // Escape literal percent signs, leaving only the frame placeholder.
+        let directory = video.directory.to_string_lossy().replace('%', "%%");
+        command.arg("-start_number").arg(video.start.to_string()).arg("-i").arg(PathBuf::from(directory).join("frame_%05d.png"));
+    }
     if let Some(audio) = video.audio {
         command.arg("-i").arg(audio);
     }
@@ -169,7 +171,7 @@ fn command(ffmpeg: &Path, video: &Video<'_>, encoder: Encoder) -> Command {
         }
         Encoder::Cpu => {
             command.args(["-preset", "veryfast"]);
-            command.arg("-threads").arg(crate::resources::Resources::detect().threads(video.width, video.height).to_string());
+            command.arg("-threads").arg(&threads);
         }
     }
     command
@@ -200,35 +202,56 @@ pub fn stderr_tail(path: &Path) -> String {
     .unwrap_or_default()
 }
 
-pub fn encode(ffmpeg: &Path, video: &Video<'_>, encoder: Encoder, stderr: &Path, mut progress: impl FnMut(i64)) -> Result<(), String> {
-    let mut command = command(ffmpeg, video, encoder);
+type FrameFeed<'a> = dyn FnMut(ChildStdin, &AtomicBool) -> Result<(), String> + Send + 'a;
+
+pub fn encode(
+    ffmpeg: &Path,
+    video: &Video<'_>,
+    encoder: Encoder,
+    stderr: &Path,
+    feed: Option<&mut FrameFeed<'_>>,
+    mut progress: impl FnMut(i64),
+) -> Result<(), String> {
+    let mut command = command(ffmpeg, video, encoder, feed.is_some());
     let errors = std::fs::File::create(stderr).map_err(|e| e.to_string())?;
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::from(errors));
+    command.stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::from(errors));
     let mut child = command.spawn().map_err(|e| format!("FFmpeg 실행: {e}"))?;
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return Err("FFmpeg 진행률 출력이 없습니다".into());
     };
-    for line in BufReader::new(stdout).lines() {
-        match line {
-            Ok(line) => {
-                if let Some(value) = line.strip_prefix("frame=").and_then(|v| v.trim().parse::<i64>().ok()) {
+    let ended = AtomicBool::new(false);
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        let feeder = feed.zip(stdin).map(|(feed, stdin)| scope.spawn(|| feed(stdin, &ended)));
+        let mut frames = 0;
+        let read = (|| -> std::io::Result<()> {
+            for line in BufReader::new(stdout).lines() {
+                if let Some(value) = line?.strip_prefix("frame=").and_then(|v| v.trim().parse::<i64>().ok()) {
+                    frames = value;
                     progress(value.clamp(0, video.end - video.start));
                 }
             }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("FFmpeg 진행률 읽기: {error}"));
-            }
+            Ok(())
+        })();
+        ended.store(true, Ordering::Relaxed);
+        if read.is_err() {
+            let _ = child.kill();
         }
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("{} 종료 {status}: {}", encoder.name(), stderr_tail(stderr)));
-    }
-    Ok(())
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let fed = feeder.map(|handle| handle.join().map_err(|_| "FFmpeg 프레임 공급 중 오류가 발생했습니다".to_owned())).transpose()?;
+        read.map_err(|e| format!("FFmpeg 진행률 읽기: {e}"))?;
+        if !status.success() {
+            let source = fed.and_then(Result::err).unwrap_or_default();
+            return Err(format!("{} 종료 {status}: {} {source}", encoder.name(), stderr_tail(stderr)));
+        }
+        fed.transpose()?;
+        if frames != video.end - video.start {
+            return Err(format!("FFmpeg가 {frames}/{} 프레임만 인코딩했습니다", video.end - video.start));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -266,7 +289,7 @@ mod tests {
         assert!(events.iter().any(|message| message.starts_with(&format!("{} 샘플", selected.name()))));
         assert_eq!(std::fs::read(&output).unwrap(), b"existing output must survive probes");
         let encoded = root.join("selected.mp4");
-        encode(&ffmpeg, &Video { output: &encoded, ..video }, selected, &root.join("selected.stderr"), |_| {}).unwrap();
+        encode(&ffmpeg, &Video { output: &encoded, ..video }, selected, &root.join("selected.stderr"), None, |_| {}).unwrap();
         assert!(std::fs::metadata(encoded).unwrap().len() > 128);
         assert!(root.canonicalize().unwrap().starts_with(std::env::temp_dir().canonicalize().unwrap()));
         std::fs::remove_dir_all(root).unwrap();
@@ -286,7 +309,7 @@ mod tests {
             audio: Some(Path::new("mix.wav")),
             output: Path::new("out.mp4"),
         };
-        let command = command(Path::new("ffmpeg"), &video, Encoder::Nvenc);
+        let command = command(Path::new("ffmpeg"), &video, Encoder::Nvenc, false);
         let args: Vec<_> = command.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
         assert!(args.windows(2).any(|v| v == ["-framerate", "30000/1001"]));
         assert!(args.windows(2).any(|v| v == ["-start_number", "120"]));
@@ -327,7 +350,7 @@ mod tests {
                 output: &output,
             };
             let mut done = 0;
-            encode(&ffmpeg, &video, encoder, &frames.join("stderr.log"), |value| done = value).unwrap();
+            encode(&ffmpeg, &video, encoder, &frames.join("stderr.log"), None, |value| done = value).unwrap();
             assert_eq!(done, 6);
             let result = Command::new(&ffprobe).args(["-v", "error", "-count_frames", "-show_streams", "-of", "json"]).arg(&output).output().unwrap();
             assert!(result.status.success());

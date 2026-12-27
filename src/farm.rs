@@ -39,6 +39,8 @@ const MAX_TRANSFER_FILE: u64 = 32 * 1024 * 1024 * 1024;
 const MAX_TRANSFER_TOTAL: u64 = 256 * 1024 * 1024 * 1024;
 const MAX_TRANSFER_FILES: usize = 20_000;
 const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
+const WORK_SHARE_INTERVAL: Duration = Duration::from_millis(750);
+const MIN_WINDOW_BATCH: i64 = 8;
 
 fn comp_frame_count(rate: FrameRate, duration: Tick) -> Result<i64, String> {
     if rate.num <= 0 || rate.den <= 0 || !rate.as_f64().is_finite() {
@@ -208,19 +210,34 @@ pub struct WorkerInfo {
 // Workers always take from one shared queue. Split only unassigned work, so
 // ownership and already running CLI processes remain unambiguous.
 fn claim_chunk(s: &mut State, worker_id: u64, label: &str, options: &RenderOptions) -> Option<(i64, i64)> {
-    let index = s.chunks.iter().position(|c| c.status == ChunkStatus::Pending)?;
+    let index = s.chunks.iter().enumerate().filter(|(_, c)| c.status == ChunkStatus::Pending).min_by_key(|(_, c)| c.start)?.0;
     let chunk = &s.chunks[index];
-    let mut size = chunk.end - chunk.start;
+    let limit = s.stream_window.map_or(chunk.end, |(next, capacity)| (next + capacity).min(chunk.end));
+    let mut size = limit - chunk.start;
+    if size <= 0 {
+        return None;
+    }
+    // Wait for the encoder to release a useful batch instead of launching a CLI
+    // for a few frames at the far edge of the window. Always unblock its head.
+    if (options.adaptive || options.automatic)
+        && s.stream_window.is_some_and(|(next, _)| chunk.start > next)
+        && chunk.end - chunk.start >= MIN_WINDOW_BATCH
+        && size < MIN_WINDOW_BATCH
+    {
+        return None;
+    }
     if options.adaptive || options.automatic {
         let fps = s.worker_info.get(&worker_id).map_or(0.0, |w| w.fps);
         if fps > 0.0 {
             size = size.min((fps * options.target_seconds as f64).ceil().max(1.0) as i64);
         } else if options.automatic {
-            size = size.min(12);
+            size = size.min(48);
         }
-        let pending = s.chunks.iter().filter(|c| c.status == ChunkStatus::Pending).map(|c| c.end - c.start).sum::<i64>();
-        let participants =
-            s.worker_info.values().filter(|w| w.connected && w.enabled && w.ready && w.assigned.is_none()).count().min(s.max_workers).max(1) as i64;
+    }
+    if options.adaptive || options.automatic || s.stream_window.is_some() {
+        let window_end = s.stream_window.map_or(i64::MAX, |(next, capacity)| next + capacity);
+        let pending = s.chunks.iter().filter(|c| c.status == ChunkStatus::Pending).map(|c| (c.end.min(window_end) - c.start).max(0)).sum::<i64>();
+        let participants = s.worker_info.values().filter(|w| w.connected && w.enabled && w.assigned.is_none()).count().min(s.max_workers).max(1) as i64;
         size = size.min(((pending + participants - 1) / participants).max(1));
     }
     let chunk = &mut s.chunks[index];
@@ -248,6 +265,11 @@ pub struct Preview {
     pub jpeg: Arc<Vec<u8>>,
 }
 
+struct LocalWorker {
+    peer: SocketAddr,
+    frames: PathBuf,
+}
+
 #[derive(Default)]
 pub struct State {
     pub engine_update: Option<crate::effectcraft_update::Requirement>,
@@ -264,11 +286,13 @@ pub struct State {
     pub max_workers: usize,
     pub dispatch_enabled: bool,
     pub assembly_started: bool,
+    pub stream_window: Option<(i64, i64)>,
     pub final_status: String,
     disabled_workers: Vec<String>,
     pub total: i64,
     pub output: PathBuf,
     bundle: Arc<OnceLock<Result<Arc<TransferBundle>, String>>>,
+    local_worker: Option<LocalWorker>,
     pub local_progress: Option<(i64, i64, i64)>,
     pub local_started: Option<Instant>,
     pub worker_comp: Option<String>,
@@ -386,6 +410,9 @@ enum Message {
         frame: i64,
         len: u64,
         sha256: String,
+    },
+    LocalFrame {
+        frame: i64,
     },
     Progress {
         start: i64,
@@ -739,11 +766,16 @@ fn add_fonts(root: &PropGroup, builder: &mut BundleBuilder) -> Result<(), String
     Ok(())
 }
 
-fn build_bundle(config: &Config, job: &Job) -> Result<TransferBundle, String> {
+fn checked_project_bytes(config: &Config, job: &Job) -> Result<Vec<u8>, String> {
     let bytes = read_project_bytes(&config.project)?;
     if project_hash(&bytes) != job.hash {
         return Err("렌더링 중 원본 프로젝트 파일이 변경됐습니다".into());
     }
+    Ok(bytes)
+}
+
+fn build_bundle(config: &Config, job: &Job) -> Result<TransferBundle, String> {
+    let bytes = checked_project_bytes(config, job)?;
     let source = std::str::from_utf8(&bytes).map_err(|e| format!("프로젝트 문자 인코딩: {e}"))?;
     let mut project = Project::from_json(source).map_err(|e| format!("프로젝트 열기: {e}"))?;
     let root = project.comps().find_map(|(id, _)| project.item(*id).filter(|item| item.name == job.comp).map(|_| *id)).ok_or("컴포지션을 찾지 못했습니다")?;
@@ -780,13 +812,15 @@ fn managed_output(project: &Path, manifest: &Manifest) -> Result<PathBuf, String
 
 fn lock_output(output: &Path) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(output).map_err(|error| format!("프레임 저장 폴더 만들기 ({}): {error}", output.display()))?;
-    let guard = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(output.join("render.lock"))
-        .map_err(|error| format!("프레임 폴더 잠금 파일 열기: {error}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // An exclusive handle prevents a second host from opening a lock marked for deletion.
+        options.share_mode(0).custom_flags(0x0400_0000); // FILE_FLAG_DELETE_ON_CLOSE
+    }
+    let guard = options.open(output.join("render.lock")).map_err(|error| format!("프레임 폴더 잠금 파일 열기: {error}"))?;
     guard.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => "동일한 렌더 작업의 프레임 폴더를 다른 호스트가 사용 중입니다".into(),
         std::fs::TryLockError::Error(error) => format!("프레임 폴더 잠금: {error}"),
@@ -819,7 +853,7 @@ fn prepare_output(job: &Job) -> Result<(), String> {
         if existing != expected {
             return Err("프레임 저장 폴더에 다른 렌더 작업의 결과가 있습니다".into());
         }
-        return Ok(());
+        return clean_frame_files(job, false);
     }
     for entry in std::fs::read_dir(&job.output).map_err(|error| format!("출력 폴더 읽기: {error}"))? {
         let entry = entry.map_err(|error| format!("출력 폴더 항목 읽기: {error}"))?;
@@ -831,6 +865,37 @@ fn prepare_output(job: &Job) -> Result<(), String> {
     let temporary = path.with_extension("json.partial");
     std::fs::write(&temporary, bytes).map_err(|error| format!("작업 정보 저장: {error}"))?;
     std::fs::rename(&temporary, &path).map_err(|error| format!("작업 정보 확정: {error}"))
+}
+
+fn clean_frame_files(job: &Job, completed: bool) -> Result<(), String> {
+    for entry in std::fs::read_dir(&job.output).map_err(|e| format!("프레임 폴더 읽기: {e}"))? {
+        let entry = entry.map_err(|e| format!("프레임 폴더 항목 읽기: {e}"))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let frame_file = name.strip_prefix("frame_").is_some_and(|rest| {
+            let (number, suffix) = rest.split_once('.').unwrap_or_default();
+            number.len() >= 5
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && ((completed && suffix == "png")
+                    || suffix
+                        .strip_prefix("worker_")
+                        .and_then(|s| s.strip_suffix(".partial"))
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
+        });
+        let cli_log = name
+            .strip_prefix("cli_")
+            .and_then(|s| s.strip_suffix(".stderr"))
+            .and_then(|s| s.split_once('_'))
+            .is_some_and(|(start, end)| start.parse::<i64>().is_ok() && end.parse::<i64>().is_ok());
+        if (frame_file || cli_log || name == "effectcraft-farm.json.partial") && !entry.file_type().map_err(|e| format!("임시 파일 확인: {e}"))?.is_dir()
+        {
+            std::fs::remove_file(entry.path()).map_err(|e| format!("임시 파일 삭제 {}: {e}", entry.path().display()))?;
+        }
+    }
+    if completed {
+        std::fs::remove_file(job.output.join("effectcraft-farm.json")).map_err(|e| format!("프레임 작업 정보 삭제: {e}"))?;
+    }
+    Ok(())
 }
 
 fn frame_path(output: &Path, frame: i64) -> PathBuf {
@@ -876,12 +941,16 @@ fn partition_frames(output: &Path, start: i64, end: i64, size: i64, mut progress
     Ok(chunks)
 }
 
-// Only frames already checksum-verified by receive_path may be retained here.
+// Only frames validated and published to the host's frame directory may be retained.
 fn retain_received_prefix(s: &mut State, start: i64, end: i64, received: i64) {
-    if received <= 0 || received >= end - start {
+    if received <= 0 {
         return;
     }
     if let Some(chunk) = s.chunks.iter_mut().find(|c| c.start == start && c.end == end) {
+        if received == end - start {
+            chunk.status = ChunkStatus::Done;
+            return;
+        }
         chunk.start = start + received;
         s.chunks.push(Chunk { start, end: start + received, status: ChunkStatus::Done, attempts: 0, worker: String::new() });
         s.event("INFO", "recovery", format!("{start}–{} 검증된 프레임 보존 · 나머지만 재시도", start + received));
@@ -905,6 +974,36 @@ pub fn preview_frame(output: &Path, frame: i64) -> Result<Preview, String> {
         return Err(format!("프레임 {frame}: 아직 수신되지 않았거나 렌더되지 않았습니다"));
     }
     make_preview(&path, frame)
+}
+
+pub fn preview_video(ffmpeg: &Path, video: &Path, frame: i64, start: i64, rate: FrameRate) -> Result<Preview, String> {
+    // Seek just before the requested timestamp so fractional frame rates round toward the target.
+    let seconds = ((frame - start) as f64 - 0.25).max(0.0) * rate.den as f64 / rate.num as f64;
+    let mut command = Command::new(ffmpeg);
+    configure_cli(&mut command);
+    let result = command
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
+        .arg(format!("{seconds:.9}"))
+        .arg("-i")
+        .arg(video)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(480,iw)':'min(270,ih)':force_original_aspect_ratio=decrease",
+            "-c:v",
+            "mjpeg",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .output()
+        .map_err(|e| format!("MP4 미리보기 실행: {e}"))?;
+    if !result.status.success() {
+        return Err(format!("MP4 미리보기 실패: {}", String::from_utf8_lossy(&result.stderr)));
+    }
+    validate_preview(&result.stdout)?;
+    Ok(Preview { frame, jpeg: Arc::new(result.stdout) })
 }
 
 pub fn render_preview(config: &Config, frame: i64) -> Result<Preview, String> {
@@ -1101,9 +1200,11 @@ fn initialize_coordinator_state(state: &Shared, config: &Config, job: &Job, scan
     s.max_workers = config.max_workers;
     s.dispatch_enabled = false;
     s.assembly_started = false;
+    s.stream_window = None;
     s.final_status = "프레임 렌더링 대기".into();
     s.disabled_workers = config.disabled_workers.clone();
     s.bundle = Arc::new(OnceLock::new());
+    s.local_worker = None;
     s.started = None;
     s.finished_elapsed = None;
     s.final_result = None;
@@ -1154,15 +1255,15 @@ fn receive_path(reader: &mut BufReader<TcpStream>, path: &Path, len: u64, sha256
     let result = (|| -> Result<(), String> {
         let mut remaining = len;
         let mut hash = Sha256::new();
-        let mut buf = [0_u8; 128 * 1024];
         while remaining > 0 {
-            let limit = usize::try_from(remaining.min(buf.len() as u64)).map_err(|e| e.to_string())?;
-            let n = reader.read(&mut buf[..limit]).map_err(|e| format!("파일 수신: {e}"))?;
+            let buffer = reader.fill_buf().map_err(|e| format!("파일 수신: {e}"))?;
+            let n = remaining.min(buffer.len() as u64) as usize;
             if n == 0 {
                 return Err("파일 수신 중 연결이 끊겼습니다".into());
             }
-            file.write_all(&buf[..n]).map_err(|e| format!("수신 파일 저장: {e}"))?;
-            hash.update(&buf[..n]);
+            file.write_all(&buffer[..n]).map_err(|e| format!("수신 파일 저장: {e}"))?;
+            hash.update(&buffer[..n]);
+            reader.consume(n);
             remaining -= n as u64;
         }
         if format!("{:x}", hash.finalize()) != sha256.to_ascii_lowercase() {
@@ -1211,9 +1312,13 @@ struct TempWorkspace {
 
 impl TempWorkspace {
     fn new() -> Result<Self, String> {
+        Self::in_directory(&std::env::temp_dir())
+    }
+
+    fn in_directory(parent: &Path) -> Result<Self, String> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| format!("임시 폴더 시간: {e}"))?.as_nanos();
-        let root = std::env::temp_dir().join(format!("effectcraft-farm-worker-{}-{now}", std::process::id()));
-        std::fs::create_dir(&root).map_err(|e| format!("클라이언트 임시 폴더 만들기: {e}"))?;
+        let root = parent.join(format!("effectcraft-farm-worker-{}-{now}", std::process::id()));
+        std::fs::create_dir(&root).map_err(|e| format!("임시 폴더 만들기: {e}"))?;
         Ok(Self { root, cleaned: false })
     }
 
@@ -1250,7 +1355,7 @@ fn receive_bundle(reader: &mut BufReader<TcpStream>, config: &mut Config, messag
     }
     let workspace = TempWorkspace::new()?;
     let project_path = workspace.root.join("project.ecproj");
-    receive_path(reader, &project_path, project_len, &project_sha256, true)?;
+    receive_path(reader, &project_path, project_len, &project_sha256, false)?;
     let mut total_bytes = project_len;
     for _ in 0..file_count {
         let Message::File { name, len, sha256 } = receive(reader)? else {
@@ -1266,7 +1371,7 @@ fn receive_bundle(reader: &mut BufReader<TcpStream>, config: &mut Config, messag
         let target = workspace.root.join(&name);
         let parent = target.parent().ok_or("소스 폴더가 없습니다")?;
         std::fs::create_dir_all(parent).map_err(|e| format!("소스 폴더 만들기: {e}"))?;
-        receive_path(reader, &target, len, &sha256, true)?;
+        receive_path(reader, &target, len, &sha256, false)?;
     }
     let output = workspace.root.join("frames");
     std::fs::create_dir(&output).map_err(|e| format!("임시 프레임 폴더 만들기: {e}"))?;
@@ -1320,7 +1425,7 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
     }
     let ip = peer.ip().to_string();
     let label = format!("{name} @ {ip}");
-    let worker_id: Result<u64, &'static str> = {
+    let registration = {
         let mut s = lock(state);
         if s.workers >= MAX_WORKERS || s.next_worker_id == u64::MAX {
             Err("호스트 연결 한도를 넘었습니다")
@@ -1336,6 +1441,11 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
             let id = s.next_worker_id;
             s.workers += 1;
             let enabled = !s.disabled_workers.contains(&ip) && !s.disabled_workers.contains(&label);
+            let local_frames = if peer.ip().is_loopback() && s.local_worker.as_ref().is_some_and(|local| local.peer == peer) {
+                s.local_worker.take().map(|local| local.frames)
+            } else {
+                None
+            };
             s.worker_info.insert(
                 id,
                 WorkerInfo {
@@ -1352,15 +1462,15 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
                     transferred_bytes: 0,
                     transfer_seconds: 0.0,
                     preview: None,
-                    ready: false,
+                    ready: local_frames.is_some(),
                     profile: String::new(),
                 },
             );
-            Ok(id)
+            Ok((id, local_frames))
         }
     };
-    let worker_id = match worker_id {
-        Ok(id) => id,
+    let (worker_id, local_frames) = match registration {
+        Ok(worker) => worker,
         Err(detail) => {
             send(&mut stream, &Message::Error { detail: detail.into() })?;
             return Err(detail.into());
@@ -1375,8 +1485,9 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
     }
     log(state, format!("{label} 연결"));
     let mut assigned: Option<(i64, i64)> = None;
-    let mut prepared = false;
+    let mut prepared = local_frames.is_some();
     let mut received_frames = 0_i64;
+    let mut last_transfer_log = Instant::now();
     let result = (|| -> Result<(), String> {
         loop {
             match receive(&mut reader) {
@@ -1476,7 +1587,10 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
                     let can_share = (config.render.adaptive || config.render.automatic)
                         && idle
                         && running < s.max_workers
-                        && !s.chunks.iter().any(|c| c.status == ChunkStatus::Pending)
+                        && !s
+                            .chunks
+                            .iter()
+                            .any(|c| c.status == ChunkStatus::Pending && s.stream_window.is_none_or(|(next, capacity)| c.start < next + capacity))
                         && end - start - done >= 2;
                     let mut new_end = end;
                     if can_share {
@@ -1510,23 +1624,43 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
                         info.preview = Some(preview);
                     }
                 }
-                Ok(Message::Frame { frame, len, sha256 }) if assigned.is_some() => {
+                Ok(message @ (Message::Frame { .. } | Message::LocalFrame { .. })) if assigned.is_some() => {
                     let transfer_started = Instant::now();
                     let (start, end) = assigned.ok_or("작업 구간이 없습니다")?;
-                    if frame != start.saturating_add(received_frames) || frame >= end || len > 512 * 1024 * 1024 {
+                    let (frame, remote) = match message {
+                        Message::Frame { frame, len, sha256 } => (frame, Some((len, sha256))),
+                        Message::LocalFrame { frame } => (frame, None),
+                        _ => break Err("프레임 메시지가 잘못됐습니다".into()),
+                    };
+                    if frame != start.saturating_add(received_frames) || frame >= end || remote.as_ref().is_some_and(|(len, _)| *len > 512 * 1024 * 1024) {
                         break Err("프레임 번호 또는 크기가 작업 지시와 다릅니다".into());
                     }
                     let target = frame_path(&job.output, frame);
-                    let partial = job.output.join(format!("frame_{frame:05}.worker_{worker_id}.partial"));
-                    receive_path(&mut reader, &partial, len, &sha256, config.render.durable_writes)?;
+                    let (partial, len) = if let Some((len, sha256)) = remote {
+                        let partial = job.output.join(format!("frame_{frame:05}.worker_{worker_id}.partial"));
+                        receive_path(&mut reader, &partial, len, &sha256, config.render.durable_writes)?;
+                        (partial, len)
+                    } else if let Some(directory) = &local_frames {
+                        let path = frame_path(directory, frame);
+                        if config.render.durable_writes {
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(&path)
+                                .and_then(|file| file.sync_all())
+                                .map_err(|e| format!("로컬 프레임 동기화: {e}"))?;
+                        }
+                        (path, 0)
+                    } else {
+                        break Err("이 연결에서는 로컬 프레임을 사용할 수 없습니다".into());
+                    };
                     if !valid_png(&partial) {
                         let _ = std::fs::remove_file(&partial);
                         break Err(format!("수신 프레임 {frame}이 손상됐습니다"));
                     }
-                    if target.exists() {
-                        std::fs::remove_file(&target).map_err(|e| format!("이전 프레임 교체: {e}"))?;
+                    if let Err(error) = std::fs::rename(&partial, &target) {
+                        let _ = std::fs::remove_file(&partial);
+                        break Err(format!("프레임 확정: {error}"));
                     }
-                    std::fs::rename(&partial, &target).map_err(|e| format!("프레임 확정: {e}"))?;
                     received_frames += 1;
                     let mut s = lock(state);
                     if let Some(info) = s.worker_info.get_mut(&worker_id) {
@@ -1534,10 +1668,17 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
                         info.transferred_bytes += len;
                         info.transfer_seconds += transfer_started.elapsed().as_secs_f64();
                     }
-                    s.event("DEBUG", "frame", format!("{label}: 프레임 {frame} 검증·저장 · {len} bytes · {:.3}초", transfer_started.elapsed().as_secs_f64()));
+                    if len > 0 && last_transfer_log.elapsed() >= Duration::from_secs(5) {
+                        s.event(
+                            "DEBUG",
+                            "frame",
+                            format!("{label}: 프레임 {frame} 검증·저장 · {len} bytes · {:.3}초", transfer_started.elapsed().as_secs_f64()),
+                        );
+                        last_transfer_log = Instant::now();
+                    }
                 }
-                Ok(Message::Complete { start, end, ok, detail }) if assigned == Some((start, end)) => {
-                    let verified = ok && received_frames == end - start && chunk_complete(&job.output, start, end);
+                Ok(Message::Complete { start, end, detail, .. }) if assigned == Some((start, end)) => {
+                    let verified = received_frames == end - start;
                     {
                         let mut s = lock(state);
                         if let Some(chunk) = s.chunks.iter_mut().find(|c| c.start == start && c.end == end) {
@@ -1566,9 +1707,9 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
                             info.assigned = None;
                             info.current_done = 0;
                         }
-                    }
-                    if !verified {
-                        retain_received_prefix(&mut lock(state), start, end, received_frames);
+                        if !verified {
+                            retain_received_prefix(&mut s, start, end, received_frames);
+                        }
                     }
                     assigned = None;
                     if verified {
@@ -1590,6 +1731,8 @@ fn serve_worker(mut stream: TcpStream, peer: SocketAddr, config: &Config, job: &
         }
         retain_received_prefix(&mut s, start, end, received_frames);
         s.event("WARN", "scheduler", format!("{label}: 연결 종료 · {start}–{end} 공용 대기열로 반환"));
+        drop(s);
+        maybe_start_assembly(config, job, state);
     }
     let mut s = lock(state);
     s.workers = s.workers.saturating_sub(1);
@@ -1614,18 +1757,57 @@ pub fn set_worker_enabled(state: &Shared, id: u64, enabled: bool) -> Option<(Str
     Some((ip, label))
 }
 
-pub fn begin_render(config: &Config, job: &Job, state: &Shared) {
+pub fn begin_render(config: &Config, job: &Job, state: &Shared, stop: &Arc<AtomicBool>) {
+    let ffmpeg = (config.render.automatic || config.render.nvenc).then(|| crate::encoding::locate(&config.render.ffmpeg, &config.cli).ok()).flatten();
     {
         let mut s = lock(state);
+        if s.dispatch_enabled {
+            return;
+        }
+        if ffmpeg.is_some() && job.end - job.start > 24 && s.chunks.iter().any(|chunk| chunk.status == ChunkStatus::Pending) {
+            let rgba_bytes = (u64::from(job.width) * u64::from(job.height)).saturating_mul(4).max(1);
+            let participants = s.worker_info.values().filter(|info| info.connected && info.enabled).count().min(s.max_workers) as u64;
+            let capacity = ((512 * 1024 * 1024) / rgba_bytes).clamp(32.max(participants * 2), 256) as i64;
+            s.stream_window = Some((job.start, capacity));
+        }
         s.dispatch_enabled = true;
         s.started = Some(Instant::now());
         s.final_status = "프레임 렌더링 중".into();
         s.note("호스트가 렌더링을 시작했습니다");
     }
+    if let Some(ffmpeg) = ffmpeg.filter(|_| lock(state).stream_window.is_some()) {
+        let (config, job, state, stop) = (config.clone(), job.clone(), state.clone(), stop.clone());
+        let output_guard = job.output_guard.upgrade();
+        thread::spawn(move || {
+            let _output_guard = output_guard;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assemble_ffmpeg(&config, &job, &state, &ffmpeg, Some(&stop))))
+                .unwrap_or_else(|_| Err("렌더링과 동시 MP4 인코딩 중 오류가 발생했습니다".into()));
+            if result.is_err() {
+                let mut s = lock(&state);
+                let untouched = s.stream_window.is_some_and(|(next, _)| next == job.start);
+                if stop.load(Ordering::Relaxed) && !s.assembly_started {
+                    s.dispatch_enabled = false;
+                    s.stream_window = None;
+                    return;
+                }
+                if untouched {
+                    s.stream_window = None;
+                    s.assembly_started = false;
+                    s.event("WARN", "encoder", "동시 인코딩을 시작하지 못했습니다. 프레임 수신 후 인코딩합니다");
+                    drop(s);
+                    maybe_start_assembly(&config, &job, &state);
+                    return;
+                }
+                s.dispatch_enabled = false;
+            }
+            finish_assembly(&config, &job, &state, result);
+        });
+        return;
+    }
     maybe_start_assembly(config, job, state);
 }
 
-pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Result<(), String> {
+pub fn run_worker(mut config: Config, state: Shared, stop: Arc<AtomicBool>, mut job: Option<Job>) -> Result<(), String> {
     lock(&state).engine_mismatch = false;
     if !config.cli.is_file() {
         return Err(format!("렌더 CLI 파일이 없습니다: {}", config.cli.display()));
@@ -1635,8 +1817,32 @@ pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Resul
     stream.set_read_timeout(Some(Duration::from_secs(3600))).map_err(|e| e.to_string())?;
     let mut reader = BufReader::with_capacity(1024 * 1024, stream.try_clone().map_err(|e| e.to_string())?);
     let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "worker".into());
-    send(&mut stream, &Message::Hello { token: config.token.clone(), name, protocol: PROTOCOL_VERSION, engine: config.engine.clone() })?;
-    let comp = match receive(&mut reader)? {
+    let local = job.is_some();
+    let mut workspace = None;
+    let local_peer = if let Some(job) = &mut job {
+        let peer = stream.local_addr().map_err(|e| format!("로컬 워커 소켓 확인: {e}"))?;
+        if !peer.ip().is_loopback() || !stream.peer_addr().is_ok_and(|host| host.ip().is_loopback()) {
+            return Err("로컬 워커는 같은 PC의 호스트에 연결해야 합니다".into());
+        }
+        // Stage on the same volume so the coordinator can publish each frame by renaming it.
+        let staging = TempWorkspace::in_directory(&job.output)?;
+        config.output = staging.root.clone();
+        job.output = staging.root.clone();
+        workspace = Some(staging);
+        lock(&state).local_worker = Some(LocalWorker { peer, frames: job.output.clone() });
+        Some(peer)
+    } else {
+        None
+    };
+    let hello = Message::Hello { token: config.token.clone(), name, protocol: PROTOCOL_VERSION, engine: config.engine.clone() };
+    let ready = send(&mut stream, &hello).and_then(|()| receive(&mut reader));
+    if let Some(peer) = local_peer {
+        let mut s = lock(&state);
+        if s.local_worker.as_ref().is_some_and(|registration| registration.peer == peer) {
+            s.local_worker = None;
+        }
+    }
+    let comp = match ready? {
         Message::Ready { comp, queue, engine } => {
             if !check_engine(&config, &engine, &state)? {
                 lock(&state).engine_mismatch = true;
@@ -1655,12 +1861,16 @@ pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Resul
         Message::Error { detail } => return Err(detail),
         _ => return Err("서버 인증 응답이 잘못됐습니다".into()),
     };
-    let mut config = config;
-    let mut workspace: Option<TempWorkspace> = None;
-    let mut job: Option<Job> = None;
+    if local {
+        log(&state, "로컬 워커가 원본 프로젝트와 미디어를 직접 사용합니다");
+    }
+    let mut check_local_project = local;
     let mut previous_profile = String::new();
+    let mut last_preview = None::<Instant>;
+    let mut frame_bytes = Vec::new();
     log(&state, format!("호스트 연결 완료 · {comp} · 렌더 지시 대기"));
-    while !stop.load(Ordering::Relaxed) {
+    // The local directory must outlive every frame notification, including on stop.
+    while local || !stop.load(Ordering::Relaxed) {
         send(&mut stream, &Message::Request)?;
         match receive(&mut reader)? {
             message @ Message::Bundle { .. } if workspace.is_none() => {
@@ -1675,8 +1885,12 @@ pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Resul
             }
             Message::Assign { start, end, fps_num, fps_den, comp } => {
                 let job = job.as_ref().ok_or("호스트 프로젝트를 아직 받지 못했습니다")?;
-                if start < 0 || end <= start || end > job.total || fps_num != job.rate.num || fps_den != job.rate.den || comp != job.comp {
+                if start < job.start || end <= start || end > job.end || fps_num != job.rate.num || fps_den != job.rate.den || comp != job.comp {
                     return Err("서버 작업 범위 또는 설정이 프로젝트와 다릅니다".into());
+                }
+                if check_local_project {
+                    checked_project_bytes(&config, job)?;
+                    check_local_project = false;
                 }
                 let resources = crate::resources::Resources::detect();
                 if config.render.automatic {
@@ -1713,24 +1927,14 @@ pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Resul
                 let original_end = end;
                 let mut assigned_end = end;
                 let mut sent_until = start;
-                let mut last_preview = Instant::now().checked_sub(Duration::from_secs(30)).unwrap_or_else(Instant::now);
                 let mut last_report = Instant::now();
+                let mut last_share_check = None::<Instant>;
                 let mut preview_error_reported = false;
                 let mut preview_interval = config.render.preview_seconds;
                 let result = render_chunk(&config, job, start, end, |done| {
                     let done = done.min(assigned_end - start);
-                    send(&mut stream, &Message::Progress { start, end: assigned_end, done })?;
-                    match receive(&mut reader)? {
-                        Message::Continue { end: new_end } if new_end >= start + done && new_end > start && new_end <= assigned_end => {
-                            if new_end < assigned_end {
-                                log(&state, format!("작업 공유: {new_end}–{assigned_end}프레임을 다른 PC가 지원"));
-                            }
-                            assigned_end = new_end;
-                        }
-                        _ => return Err("호스트 진행 응답이 잘못됐습니다".into()),
-                    }
                     lock(&state).local_progress = Some((start, assigned_end, done));
-                    if done > 0 && config.render.previews && (last_preview.elapsed().as_secs() >= preview_interval as u64 || done == assigned_end - start) {
+                    if done > 0 && config.render.previews && last_preview.is_none_or(|last| last.elapsed().as_secs() >= preview_interval as u64) {
                         let frame = start + done - 1;
                         let preview_started = Instant::now();
                         match make_preview(&frame_path(&job.output, frame), frame) {
@@ -1751,19 +1955,49 @@ pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Resul
                             // Applied after this chunk to keep the running render's config immutable.
                             preview_interval = preview_interval.max(seconds.clamp(3, 30));
                         }
-                        last_preview = Instant::now();
+                        last_preview = Some(Instant::now());
                     }
                     // The CLI keeps rendering while this thread uploads completed PNGs.
                     while sent_until < start + done {
                         let path = frame_path(&job.output, sent_until);
+                        if local {
+                            send(&mut stream, &Message::LocalFrame { frame: sent_until })?;
+                            sent_until += 1;
+                            continue;
+                        }
                         let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
                         if len > 512 * 1024 * 1024 {
                             return Err("전송 프레임이 512MB를 넘습니다".into());
                         }
-                        let sha256 = file_sha256(&path)?;
-                        send(&mut stream, &Message::Frame { frame: sent_until, len, sha256 })?;
-                        send_path(&mut stream, &path, len)?;
+                        if len <= 8 * 1024 * 1024 {
+                            frame_bytes.resize(len as usize, 0);
+                            std::fs::File::open(&path).and_then(|mut file| file.read_exact(&mut frame_bytes)).map_err(|e| format!("전송 프레임 읽기: {e}"))?;
+                            send(&mut stream, &Message::Frame { frame: sent_until, len, sha256: project_hash(&frame_bytes) })?;
+                            stream.write_all(&frame_bytes).map_err(|e| format!("프레임 전송: {e}"))?;
+                        } else {
+                            let sha256 = file_sha256(&path)?;
+                            send(&mut stream, &Message::Frame { frame: sent_until, len, sha256 })?;
+                            send_path(&mut stream, &path, len)?;
+                        }
+                        std::fs::remove_file(&path).map_err(|e| format!("전송한 임시 프레임 삭제: {e}"))?;
                         sent_until += 1;
+                    }
+                    if (config.render.adaptive || config.render.automatic)
+                        && assigned_end - start - done >= 2
+                        && last_share_check.is_none_or(|last| last.elapsed() >= WORK_SHARE_INTERVAL)
+                    {
+                        send(&mut stream, &Message::Progress { start, end: assigned_end, done })?;
+                        match receive(&mut reader)? {
+                            Message::Continue { end: new_end } if new_end >= start + done && new_end > start && new_end <= assigned_end => {
+                                if new_end < assigned_end {
+                                    log(&state, format!("작업 공유: {new_end}–{assigned_end}프레임을 다른 PC가 지원"));
+                                    assigned_end = new_end;
+                                    lock(&state).local_progress = Some((start, assigned_end, done));
+                                }
+                            }
+                            _ => return Err("호스트 진행 응답이 잘못됐습니다".into()),
+                        }
+                        last_share_check = Some(Instant::now());
                     }
                     if last_report.elapsed() >= Duration::from_secs(5) || done == end - start {
                         lock(&state).event(
@@ -1780,6 +2014,7 @@ pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Resul
                     }
                     Ok(assigned_end)
                 });
+                let _ = std::fs::remove_file(job.output.join(format!("cli_{start}_{original_end}.stderr")));
                 let end = assigned_end;
                 config.render.preview_seconds = preview_interval;
                 if result.is_err() && config.render.automatic && config.gpu {
@@ -1797,12 +2032,12 @@ pub fn run_worker(config: Config, state: Shared, stop: Arc<AtomicBool>) -> Resul
                     ),
                     Err(e) => (false, e.chars().take(1800).collect::<String>()),
                 };
-                if ok {
-                    for frame in start..original_end {
-                        let path = frame_path(&job.output, frame);
-                        if path.exists() {
-                            std::fs::remove_file(&path).map_err(|e| format!("전송한 임시 프레임 삭제: {e}"))?;
-                        }
+                for frame in sent_until..original_end {
+                    let path = frame_path(&job.output, frame);
+                    if let Err(error) = std::fs::remove_file(&path)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(format!("임시 프레임 삭제 {}: {error}", path.display()));
                     }
                 }
                 send(&mut stream, &Message::Complete { start, end, ok, detail: detail.clone() })?;
@@ -1936,17 +2171,12 @@ fn render_chunk_controlled(
         thread::sleep(Duration::from_millis(config.render.poll_ms));
     };
     if !status.success() && !yielded {
-        let mut file = std::fs::File::open(&stderr_path).map_err(|e| format!("CLI 오류 기록 읽기: {e}"))?;
-        let len = file.metadata().map_err(|e| format!("CLI 오류 기록 정보: {e}"))?.len();
-        file.seek(SeekFrom::Start(len.saturating_sub(4000))).map_err(|e| format!("CLI 오류 기록 위치: {e}"))?;
-        let mut bytes = Vec::new();
-        file.take(4000).read_to_end(&mut bytes).map_err(|e| format!("CLI 오류 기록 읽기: {e}"))?;
-        let tail = String::from_utf8_lossy(&bytes);
+        let tail = crate::encoding::stderr_tail(&stderr_path);
         let _ = std::fs::remove_file(&stderr_path);
         return Err(format!("CLI 종료 {status}: {tail}"));
     }
     let _ = std::fs::remove_file(&stderr_path);
-    if !chunk_complete(&config.output, start, target_end) {
+    if next != target_end {
         return Err("CLI는 종료됐지만 일부 PNG 프레임이 없거나 손상됐습니다".into());
     }
     Ok(target_end)
@@ -1955,11 +2185,14 @@ fn render_chunk_controlled(
 fn maybe_start_assembly(config: &Config, job: &Job, state: &Shared) {
     {
         let mut s = lock(state);
-        if s.assembly_started || s.chunks.is_empty() || !s.chunks.iter().all(|c| c.status == ChunkStatus::Done) {
+        if !s.dispatch_enabled || s.assembly_started || s.chunks.is_empty() || !s.chunks.iter().all(|c| c.status == ChunkStatus::Done) {
             return;
         }
         s.assembly_started = true;
         s.final_status = "호스트에서 최종 MP4 합치는 중".into();
+        if s.stream_window.is_some() {
+            return;
+        }
     }
     let config = config.clone();
     let job = job.clone();
@@ -1969,45 +2202,55 @@ fn maybe_start_assembly(config: &Config, job: &Job, state: &Shared) {
         log(&state, "최종 MP4 출력 시작 · PNG 검증 및 원본 오디오 구성");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assemble_final(&config, &job, &state)))
             .unwrap_or_else(|_| Err("최종 영상 합치기 중 예상하지 못한 오류가 발생했습니다".into()));
-        drop(output_guard);
-        let mut s = lock(&state);
-        s.finished_elapsed = s.started.map(|at| at.elapsed());
-        s.final_result = Some(result.clone());
-        match result {
-            Ok(()) => {
-                s.final_status = format!("최종 영상 완료: {}", config.final_video.display());
-                let message = s.final_status.clone();
-                s.note(message);
-            }
-            Err(e) => {
-                s.final_status = format!("최종 영상 실패: {e}");
-                let message = s.final_status.clone();
-                s.note(message);
-            }
-        }
+        let _output_guard = output_guard;
+        finish_assembly(&config, &job, &state, result);
     });
 }
 
-fn assembly_project(config: &Config, job: &Job) -> Result<Project, String> {
-    if std::fs::metadata(&config.project).map_err(|e| format!("원본 프로젝트 정보: {e}"))?.len() > 100_000_000 {
-        return Err("원본 프로젝트가 100MB 제한을 넘습니다".into());
-    }
-    let bytes = std::fs::read(&config.project).map_err(|e| format!("원본 프로젝트 다시 읽기: {e}"))?;
-    if project_hash(&bytes) != job.hash {
-        return Err("렌더링 중 원본 프로젝트 파일이 변경됐습니다".into());
-    }
+fn finish_assembly(config: &Config, job: &Job, state: &Shared, result: Result<(), String>) {
+    let result = result.and_then(|()| clean_frame_files(job, true).map_err(|error| format!("MP4 저장 완료 · 임시 파일 정리 실패: {error}")));
+    let mut s = lock(state);
+    s.stream_window = None;
+    s.finished_elapsed = s.started.map(|at| at.elapsed());
+    s.final_status = match &result {
+        Ok(()) => format!("최종 영상 완료: {}", config.final_video.display()),
+        Err(error) => format!("최종 영상 처리 실패: {error}"),
+    };
+    s.final_result = Some(result);
+    let message = s.final_status.clone();
+    s.note(message);
+}
+
+fn load_assembly_project(config: &Config, job: &Job) -> Result<(Project, ItemId), String> {
+    let bytes = checked_project_bytes(config, job)?;
     let text = std::str::from_utf8(&bytes).map_err(|e| format!("프로젝트 문자 인코딩: {e}"))?;
-    let mut project = Project::from_json(text).map_err(|e| format!("프로젝트 열기: {e}"))?;
-    let matches: Vec<_> =
-        project.comps().filter(|(id, _)| project.item(**id).is_some_and(|item| item.name == job.comp)).map(|(id, comp)| (*id, comp.clone())).collect();
-    let [(comp_id, comp)] = matches.as_slice() else {
+    let project = Project::from_json(text).map_err(|e| format!("프로젝트 열기: {e}"))?;
+    let mut matches = project.comps().filter(|(id, _)| project.item(**id).is_some_and(|item| item.name == job.comp));
+    let Some((&comp_id, comp)) = matches.next().filter(|_| matches.next().is_none()) else {
         return Err("원본 컴포지션을 찾을 수 없습니다".into());
     };
     if comp.frame_rate != job.rate || comp.width != job.width || comp.height != job.height || job.end > job.total {
         return Err("프로젝트의 영상 설정이 렌더 작업과 다릅니다".into());
     }
+    drop(matches);
+    Ok((project, comp_id))
+}
+
+fn assembly_project(config: &Config, job: &Job) -> Result<Project, String> {
+    let (mut project, comp_id) = load_assembly_project(config, job)?;
+    let comp = project.comp(comp_id).ok_or("원본 컴포지션이 사라졌습니다")?.clone();
     if !chunk_complete(&job.output, job.start, job.end) {
         return Err("최종 합치기 전 프레임 파일 검사에 실패했습니다".into());
+    }
+    for id in selected_items(&project, comp_id)? {
+        if let Some(item) = project.item_mut(id)
+            && let ItemKind::Footage(footage) = &mut item.kind
+        {
+            for stored in std::iter::once(&mut footage.path).chain(footage.sequence.iter_mut()).filter(|path| !path.is_empty()) {
+                let path = craft_docpath::resolve(stored, Some(&config.project)).map_err(|e| format!("원본 미디어 경로 {stored}: {e}"))?;
+                *stored = path.to_string_lossy().into_owned();
+            }
+        }
     }
     let files: Vec<String> = (job.start..job.end).map(|frame| frame_path(&job.output, frame).to_string_lossy().into_owned()).collect();
     let first = files.first().ok_or("렌더링한 프레임이 없습니다")?.clone();
@@ -2027,7 +2270,7 @@ fn assembly_project(config: &Config, job: &Job) -> Result<Project, String> {
     let item = project.add_item("Farm Render Frames", Default::default(), None, ItemKind::Footage(footage.clone()));
     let mut layer = effectcraft_project::build::layer(
         &mut project,
-        comp,
+        &comp,
         "Farm Render Frames",
         LayerSource::Footage { item },
         (job.width, job.height),
@@ -2037,7 +2280,7 @@ fn assembly_project(config: &Config, job: &Job) -> Result<Project, String> {
     layer.in_point = layer.start_time;
     layer.out_point = job.rate.tick_of(job.end);
     layer.switches.audio = false;
-    let target = project.comp_mut(*comp_id).ok_or("원본 컴포지션이 사라졌습니다")?;
+    let target = project.comp_mut(comp_id).ok_or("원본 컴포지션이 사라졌습니다")?;
     for existing in &mut target.layers {
         existing.switches.video = false;
     }
@@ -2051,7 +2294,10 @@ fn assemble_final(config: &Config, job: &Job, state: &Shared) -> Result<(), Stri
     }
     if config.render.nvenc || config.render.automatic {
         match crate::encoding::locate(&config.render.ffmpeg, &config.cli) {
-            Ok(ffmpeg) => return assemble_ffmpeg(config, job, state, &ffmpeg),
+            Ok(ffmpeg) => match assemble_ffmpeg(config, job, state, &ffmpeg, None) {
+                Ok(()) => return Ok(()),
+                Err(reason) => lock(state).event("WARN", "encoder", format!("{reason} · EffectCraft 출력 경로로 전환")),
+            },
             Err(reason) => lock(state).event("WARN", "encoder", format!("{reason} · EffectCraft 출력 경로로 전환")),
         }
     }
@@ -2064,19 +2310,20 @@ fn assemble_final(config: &Config, job: &Job, state: &Shared) -> Result<(), Stri
     assemble_legacy(&legacy, job)
 }
 
-fn assemble_ffmpeg(config: &Config, job: &Job, state: &Shared, ffmpeg: &Path) -> Result<(), String> {
+fn assemble_ffmpeg(config: &Config, job: &Job, state: &Shared, ffmpeg: &Path, stop: Option<&AtomicBool>) -> Result<(), String> {
     use crate::encoding::Video;
-    let project = assembly_project(config, job)?;
-    let (comp_id, comp) = project.comps().find(|(id, _)| project.item(**id).is_some_and(|item| item.name == job.comp)).ok_or("컴포지션이 없습니다")?;
+    let (project, comp_id) = load_assembly_project(config, job)?;
+    let comp = project.comp(comp_id).ok_or("컴포지션이 없습니다")?;
     let aspect = comp.pixel_aspect;
     if !aspect.is_finite() || aspect <= 0.0 {
         return Err("잘못된 픽셀 종횡비입니다".into());
     }
     let has_audio = config.render.audio
-        && selected_items(&project, *comp_id)?
+        && selected_items(&project, comp_id)?
             .into_iter()
             .any(|id| project.item(id).is_some_and(|item| matches!(&item.kind, ItemKind::Footage(f) if f.has_audio || f.kind == FootageKind::Audio)));
-    let workspace = TempWorkspace::new()?;
+    let parent = config.final_video.parent().ok_or("최종 출력 폴더가 없습니다")?;
+    let mut workspace = TempWorkspace::in_directory(parent)?;
     let audio = workspace.root.join("mix.wav");
     if has_audio {
         log(state, "원본 오디오 믹싱 시작 · 영상 재렌더링 없이 WAV 출력");
@@ -2098,15 +2345,28 @@ fn assemble_ffmpeg(config: &Config, job: &Job, state: &Shared, ffmpeg: &Path) ->
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(std::fs::File::create(&errors).map_err(|e| e.to_string())?));
-        let status = command.status().map_err(|e| format!("오디오 믹싱 CLI 실행: {e}"))?;
+        let status = if let Some(stop) = stop {
+            let mut child = command.spawn().map_err(|e| format!("오디오 믹싱 CLI 실행: {e}"))?;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if !stop.load(Ordering::Relaxed) || lock(state).assembly_started => thread::sleep(Duration::from_millis(50)),
+                    result => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(result.err().map_or_else(|| "오디오 믹싱이 중지됐습니다".into(), |e| format!("오디오 믹싱 상태 확인: {e}")));
+                    }
+                }
+            }
+        } else {
+            command.status().map_err(|e| format!("오디오 믹싱 CLI 실행: {e}"))?
+        };
         if !status.success() || !std::fs::metadata(&audio).is_ok_and(|m| m.len() > 44) {
             return Err(format!("원본 오디오 믹싱 실패: {}", crate::encoding::stderr_tail(&errors)));
         }
         log(state, "원본 오디오 믹싱 완료");
     }
-    let parent = config.final_video.parent().ok_or("최종 출력 폴더가 없습니다")?;
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let partial = parent.join(format!(".farm-{}-{nonce}.partial.mp4", std::process::id()));
+    let partial = workspace.root.join("partial.mp4");
     let video = Video {
         directory: &job.output,
         start: job.start,
@@ -2119,11 +2379,23 @@ fn assemble_ffmpeg(config: &Config, job: &Job, state: &Shared, ffmpeg: &Path) ->
         audio: has_audio.then_some(audio.as_path()),
         output: &partial,
     };
-    let encoders = if config.render.automatic {
+    if let Some(stop) = stop {
+        log(state, "FFmpeg 동시 인코딩 · 렌더링 순서대로 PNG를 읽고 삭제합니다");
+        for frame in job.start..(job.start + 8).min(job.end) {
+            wait_for_frame(job, frame, state, stop, None)?;
+        }
+    } else if !chunk_complete(&job.output, job.start, job.end) {
+        return Err("최종 합치기 전 프레임 파일 검사에 실패했습니다".into());
+    }
+    let mut encoders = if config.render.automatic || stop.is_some() {
         crate::encoding::rank_encoders(ffmpeg, &video, &workspace.root, |message| lock(state).event("INFO", "autotune", message))
     } else {
         crate::encoding::candidates(job.width, job.height)
     };
+    if !config.render.automatic && stop.is_some() {
+        let preferred = crate::encoding::candidates(job.width, job.height);
+        encoders.sort_by_key(|encoder| preferred.iter().position(|candidate| candidate == encoder));
+    }
     if !job.width.is_multiple_of(2) || !job.height.is_multiple_of(2) {
         lock(state).event("WARN", "encoder", "홀수 해상도를 변경하지 않기 위해 CPU YUV444 인코딩을 사용합니다");
     }
@@ -2136,12 +2408,28 @@ fn assemble_ffmpeg(config: &Config, job: &Job, state: &Shared, ffmpeg: &Path) ->
         );
         let errors = workspace.root.join(format!("{}.stderr", encoder.name()));
         let mut last_log = Instant::now();
-        let result = crate::encoding::encode(ffmpeg, &video, encoder, &errors, |done| {
+        let mut feed = |mut input: std::process::ChildStdin, ended: &AtomicBool| -> Result<(), String> {
+            let stop = stop.ok_or("렌더링 중지 상태가 없습니다")?;
+            for frame in job.start..job.end {
+                let path = wait_for_frame(job, frame, state, stop, Some(ended))?;
+                let mut file = std::fs::File::open(&path).map_err(|e| format!("인코딩 프레임 열기: {e}"))?;
+                std::io::copy(&mut file, &mut input).map_err(|e| format!("FFmpeg 프레임 전송: {e}"))?;
+                drop(file);
+                std::fs::remove_file(&path).map_err(|e| format!("인코딩 프레임 정리 {}: {e}", path.display()))?;
+                if let Some((next, _)) = &mut lock(state).stream_window {
+                    *next = frame + 1;
+                }
+            }
+            Ok(())
+        };
+        let result = crate::encoding::encode(ffmpeg, &video, encoder, &errors, stop.map(|_| &mut feed as &mut _), |done| {
             let mut s = lock(state);
-            s.final_status = format!("최종 MP4 {} · {done}/{} 프레임 · {:.1}초", encoder.name(), job.end - job.start, started.elapsed().as_secs_f64());
+            let status = format!("최종 MP4 {} · {done}/{} 프레임 · {:.1}초", encoder.name(), job.end - job.start, started.elapsed().as_secs_f64());
+            if s.assembly_started {
+                s.final_status = status.clone();
+            }
             if last_log.elapsed() >= Duration::from_secs(5) || done == job.end - job.start {
-                let message = s.final_status.clone();
-                s.event("DEBUG", "encoder", message);
+                s.event("DEBUG", "encoder", status);
                 last_log = Instant::now();
             }
         });
@@ -2150,14 +2438,31 @@ fn assemble_ffmpeg(config: &Config, job: &Job, state: &Shared, ffmpeg: &Path) ->
                 if !std::fs::metadata(&partial).is_ok_and(|m| m.len() > 128) {
                     return Err("FFmpeg MP4 출력이 비어 있습니다".into());
                 }
-                if config.final_video.exists() {
-                    return Err(format!("최종 경로에 파일이 생겼습니다. 출력 보존: {}", partial.display()));
+                if let Some(stop) = stop {
+                    loop {
+                        let s = lock(state);
+                        if s.chunks.iter().all(|chunk| chunk.status == ChunkStatus::Done) {
+                            break;
+                        }
+                        if stop.load(Ordering::Relaxed) || s.chunks.iter().any(|chunk| chunk.status == ChunkStatus::Failed) {
+                            return Err("완료되지 않은 렌더 작업의 인코딩이 중지됐습니다".into());
+                        }
+                        drop(s);
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    checked_project_bytes(config, job)?;
                 }
-                std::fs::rename(&partial, &config.final_video).map_err(|e| format!("최종 MP4 확정: {e}; {}", partial.display()))?;
+                commit_mp4(&partial, &config.final_video)?;
+                if let Err(error) = workspace.cleanup() {
+                    lock(state).event("WARN", "encoder", error);
+                }
                 log(state, format!("{} 최종 MP4 완료 · {:.2}초", encoder.name(), started.elapsed().as_secs_f64()));
                 return Ok(());
             }
             Err(error) => {
+                if lock(state).stream_window.is_some_and(|(next, _)| next > job.start) {
+                    return Err(error);
+                }
                 lock(state).event("WARN", "encoder", format!("{} 실패 · 다음 작동 경로로 전환: {error}", encoder.name()));
                 last_error = error;
             }
@@ -2166,23 +2471,44 @@ fn assemble_ffmpeg(config: &Config, job: &Job, state: &Shared, ffmpeg: &Path) ->
     Err(format!("최종 인코딩 경로가 모두 실패했습니다: {last_error}"))
 }
 
+fn wait_for_frame(job: &Job, frame: i64, state: &Shared, stop: &AtomicBool, encoder_ended: Option<&AtomicBool>) -> Result<PathBuf, String> {
+    let path = frame_path(&job.output, frame);
+    loop {
+        if encoder_ended.is_some_and(|ended| ended.load(Ordering::Relaxed)) {
+            return Err("프레임 공급 중 FFmpeg가 종료됐습니다".into());
+        }
+        {
+            let s = lock(state);
+            if (!s.assembly_started && stop.load(Ordering::Relaxed)) || s.chunks.iter().any(|chunk| chunk.status == ChunkStatus::Failed) {
+                return Err("프레임 공급이 중지됐습니다".into());
+            }
+        }
+        if valid_png(&path) {
+            return Ok(path);
+        }
+        if lock(state).assembly_started {
+            // The last worker can publish the file between validation and completion.
+            if valid_png(&path) {
+                return Ok(path);
+            }
+            return Err(format!("인코딩할 프레임 {frame}이 없습니다"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn assemble_legacy(config: &Config, job: &Job) -> Result<(), String> {
     if config.final_video.exists() {
         return Err(format!("최종 파일이 이미 있습니다. 덮어쓰지 않았습니다: {}", config.final_video.display()));
     }
     let project = assembly_project(config, job)?;
-    let scratch = std::env::temp_dir().join(format!(
-        "effectcraft-farm-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos(),
-    ));
-    std::fs::create_dir(&scratch).map_err(|e| format!("임시 프로젝트 폴더 만들기: {e}"))?;
-    let scratch_project = scratch.join("assembly.ecproj");
+    let workspace = TempWorkspace::new()?;
+    let scratch_project = workspace.root.join("assembly.ecproj");
     let json = project.to_file_json().map_err(|e| format!("임시 프로젝트 생성: {e}"))?;
     std::fs::write(&scratch_project, json).map_err(|e| format!("임시 프로젝트 저장: {e}"))?;
     let parent = config.final_video.parent().ok_or("최종 영상 폴더가 없습니다")?;
-    let name = config.final_video.file_stem().and_then(|n| n.to_str()).ok_or("최종 파일 이름을 읽을 수 없습니다")?;
-    let partial = parent.join(format!("{name}.farm-partial-{}-{}.mp4", std::process::id(), job.start));
+    let output = TempWorkspace::in_directory(parent)?;
+    let partial = output.root.join("partial.mp4");
     let start_s = format!("{:.9}", (job.rate.tick_of(job.start).seconds() - 0.000_001).max(0.0));
     let end_s = format!("{:.9}", (job.rate.tick_of(job.end).seconds() - 0.000_001).max(0.0));
     let mut command = Command::new(&config.cli);
@@ -2211,15 +2537,37 @@ fn assemble_legacy(config: &Config, job: &Job) -> Result<(), String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: String = stderr.chars().rev().take(800).collect::<String>().chars().rev().collect();
-        return Err(format!("최종 영상 출력 실패 ({}): {tail}; 임시 프로젝트: {}", output.status, scratch_project.display()));
+        return Err(format!("최종 영상 출력 실패 ({}): {tail}", output.status));
     }
     if std::fs::metadata(&partial).map_err(|e| format!("최종 임시 파일 검사: {e}"))?.len() < 128 {
         return Err(format!("최종 임시 MP4가 비어 있습니다: {}", partial.display()));
     }
-    std::fs::rename(&partial, &config.final_video).map_err(|e| format!("최종 파일 이름 확정: {e}; 임시 파일: {}", partial.display()))?;
-    let _ = std::fs::remove_file(&scratch_project);
-    let _ = std::fs::remove_dir(&scratch);
-    Ok(())
+    commit_mp4(&partial, &config.final_video)
+}
+
+fn commit_mp4(partial: &Path, output: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileW(source: *const u16, target: *const u16) -> i32;
+        }
+        let source_path = partial.canonicalize().map_err(|e| format!("임시 MP4 경로 확인: {e}"))?;
+        let target_path = output
+            .parent()
+            .ok_or("최종 출력 폴더가 없습니다")?
+            .canonicalize()
+            .map_err(|e| format!("최종 출력 폴더 확인: {e}"))?
+            .join(output.file_name().ok_or("최종 파일 이름이 없습니다")?);
+        let source = source_path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let target = target_path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        // SAFETY: Both paths are null-terminated UTF-16 buffers valid throughout the call.
+        if unsafe { MoveFileW(source.as_ptr(), target.as_ptr()) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    };
+    #[cfg(not(windows))]
+    let result = std::fs::hard_link(partial, output);
+    result.map_err(|e| format!("최종 MP4 확정 {}: {e}", output.display()))
 }
 
 #[cfg(test)]
@@ -2370,7 +2718,7 @@ mod tests {
             let mut client_config = config;
             client_config.engine = EngineVersion { installed: client.into(), latest: client_latest.map(str::to_owned) };
             let client_state = Arc::new(Mutex::new(State::default()));
-            assert!(run_worker(client_config, client_state.clone(), Arc::new(AtomicBool::new(false))).is_err());
+            assert!(run_worker(client_config, client_state.clone(), Arc::new(AtomicBool::new(false)), None).is_err());
             assert!(server.join().unwrap().is_err());
             let host_state = host_state.lock().unwrap();
             let client_state = client_state.lock().unwrap();
@@ -2453,6 +2801,20 @@ mod tests {
         assert_eq!(ranges.first(), Some(&(0, 300)));
         assert_eq!(ranges.last(), Some(&(15_600, 15_800)));
         assert!(ranges.windows(2).all(|w| w[0].1 == w[1].0));
+    }
+
+    #[test]
+    fn scheduler_waits_for_a_batch_at_the_encoder_window_edge() {
+        let mut state = State {
+            stream_window: Some((0, 32)),
+            max_workers: 2,
+            chunks: vec![Chunk { start: 31, end: 64, status: ChunkStatus::Pending, attempts: 0, worker: String::new() }],
+            ..State::default()
+        };
+        let options = RenderOptions::default();
+        assert_eq!(claim_chunk(&mut state, 1, "worker", &options), None);
+        state.stream_window = Some((8, 32));
+        assert_eq!(claim_chunk(&mut state, 1, "worker", &options), Some((31, 40)));
     }
 
     #[test]
@@ -2813,7 +3175,7 @@ mod tests {
         config.comp = "stale client selection".into();
         let client_state = state.clone();
         let client_stop = stop.clone();
-        let client = thread::spawn(move || run_worker(config, client_state, client_stop));
+        let client = thread::spawn(move || run_worker(config, client_state, client_stop, None));
         for _ in 0..100 {
             if lock(&state).messages.iter().any(|message| message.contains("렌더 준비 완료: Host Choice")) {
                 break;
@@ -2899,12 +3261,11 @@ mod tests {
             disabled_workers: Vec::new(),
             render: RenderOptions::default(),
         };
-        assert!(run_worker(client, state.clone(), Arc::new(AtomicBool::new(false))).is_ok());
+        assert!(run_worker(client, state.clone(), Arc::new(AtomicBool::new(false)), None).is_ok());
         assert!(server.join().unwrap().is_ok());
         assert!(chunk_complete(&dir, 0, 12));
         assert_eq!(worker_snapshot(&state).0.first().unwrap().completed_frames, 12);
         assert_eq!(lock(&state).local_progress, Some((0, 12, 12)));
-        assert!(lock(&state).messages.iter().any(|message| message.contains("자동 렌더 경로 선택")));
         assert!(worker_snapshot(&state).0.first().unwrap().profile.contains("RAM"));
         assert!(lock(&state).messages.iter().any(|message| message.contains("임시 프로젝트·소스·프레임 삭제 완료")));
         assert!(worker_snapshot(&state).0.first().unwrap().preview.is_some());
@@ -2921,6 +3282,108 @@ mod tests {
         assert!(render_chunk_controlled(&preview_config, &preview_job, 0, 2, Some((started, &AtomicBool::new(false))), |_| Ok(2)).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn streamed_render_uses_two_workers_and_cleans_up_after_publishing_mp4() {
+        let (Some(cli), Some(ffmpeg)) = (std::env::var_os("EFFECTCRAFT_FARM_TEST_CLI"), std::env::var_os("EFFECTCRAFT_FARM_TEST_FFMPEG")) else {
+            return;
+        };
+        let fixture = TempWorkspace::new().unwrap();
+        let project_path = fixture.root.join("scene.ecproj");
+        let mut project = Project::default();
+        let rate = FrameRate::new(30_000, 1001);
+        project.add_item("Stream", Label::None, None, ItemKind::Comp(Arc::new(Comp::new(320, 180, rate, rate.tick_of(280)))));
+        std::fs::write(&project_path, project.to_file_json().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config {
+            engine: EngineVersion { installed: "0.27.0".into(), latest: None },
+            project: project_path.clone(),
+            cli: cli.into(),
+            output: PathBuf::new(),
+            comp: "Stream".into(),
+            address: listener.local_addr().unwrap().to_string(),
+            token: "test-password".into(),
+            gpu: false,
+            range_start: 7,
+            range_end: 280,
+            chunk_frames: 64,
+            max_workers: 2,
+            final_video: fixture.root.join("final.mp4"),
+            disabled_workers: Vec::new(),
+            render: RenderOptions { automatic: false, ffmpeg: ffmpeg.to_string_lossy().into_owned(), audio: false, ..RenderOptions::default() },
+        };
+        let original = std::fs::read(&project_path).unwrap();
+        let mut job = read_job(&config).unwrap();
+        job.output = managed_output(&project_path, &Manifest::from(&job)).unwrap();
+        let guard = Arc::new(lock_output(&job.output).unwrap());
+        job.output_guard = Arc::downgrade(&guard);
+        prepare_output(&job).unwrap();
+        std::fs::write(job.output.join("frame_00007.worker_2.partial"), b"old partial").unwrap();
+        std::fs::write(job.output.join("keep.txt"), b"unrelated").unwrap();
+        prepare_output(&job).unwrap();
+        assert!(!job.output.join("frame_00007.worker_2.partial").exists());
+        let state = Arc::new(Mutex::new(State::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        initialize_coordinator_state(&state, &config, &job, || partition_frames(&job.output, job.start, job.end, config.chunk_frames, |_| true)).unwrap();
+        let servers = thread::spawn({
+            let (config, job, state, stop) = (config.clone(), job.clone(), state.clone(), stop.clone());
+            move || {
+                let workers: Vec<_> = (1..=2)
+                    .map(|index| {
+                        let (socket, peer) = listener.accept().unwrap();
+                        let peer = SocketAddr::new(format!("127.0.0.{index}").parse().unwrap(), peer.port());
+                        let (config, job, state, stop) = (config.clone(), job.clone(), state.clone(), stop.clone());
+                        thread::spawn(move || serve_worker(socket, peer, &config, &job, &state, &stop))
+                    })
+                    .collect();
+                for worker in workers {
+                    worker.join().unwrap().unwrap();
+                }
+            }
+        });
+        let clients: Vec<_> = (0..2)
+            .map(|_| {
+                let (config, stop) = (config.clone(), stop.clone());
+                thread::spawn(move || run_worker(config, Arc::new(Mutex::new(State::default())), stop, None))
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while lock(&state).workers < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&state).workers, 2);
+        begin_render(&config, &job, &state, &stop);
+        let mut encoded_during_render = false;
+        while lock(&state).final_result.is_none() && Instant::now() < deadline {
+            let s = lock(&state);
+            let received = s.worker_info.values().map(|worker| worker.completed_frames).sum::<i64>();
+            encoded_during_render |= s.stream_window.is_some_and(|(next, _)| next > job.start && received < job.end - job.start);
+            drop(s);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let s = lock(&state);
+        let result = s.final_result.clone();
+        if result.is_none() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        assert_eq!(result, Some(Ok(())), "{:?}", s.messages);
+        assert!(encoded_during_render);
+        assert!(s.worker_info.values().all(|info| info.completed_frames > 0));
+        drop(s);
+        for client in clients {
+            client.join().unwrap().unwrap();
+        }
+        servers.join().unwrap();
+        drop(guard);
+        assert_eq!(original, std::fs::read(&project_path).unwrap());
+        assert!(!std::fs::read_dir(&fixture.root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("effectcraft-farm-worker-")));
+        assert_eq!(std::fs::read(job.output.join("keep.txt")).unwrap(), b"unrelated");
+        assert!(!job.output.join("effectcraft-farm.json").exists());
+        assert!(!std::fs::read_dir(&job.output).unwrap().any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "png")));
+        #[cfg(windows)]
+        assert!(!job.output.join("render.lock").exists());
+        assert!(preview_video(Path::new(&ffmpeg), &config.final_video, job.end - 1, job.start, rate).is_ok());
     }
 
     #[test]
@@ -3261,6 +3724,9 @@ mod tests {
         if std::env::var_os("EFFECTCRAFT_FARM_TEST_CLI").is_some() {
             assemble_final(&config, &job, &Arc::new(Mutex::new(State::default()))).unwrap();
             assert!(std::fs::metadata(&config.final_video).unwrap().len() > 128);
+            let legacy = Config { final_video: dir.join("legacy.mp4"), ..config };
+            assemble_legacy(&legacy, &job).unwrap();
+            assert!(std::fs::metadata(&legacy.final_video).unwrap().len() > 128);
         }
         if std::env::var_os("EFFECTCRAFT_FARM_KEEP_TEST_OUTPUT").is_some() {
             eprintln!("test output: {}", dir.display());

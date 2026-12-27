@@ -150,8 +150,9 @@ impl Settings {
                 if !(1..=64).contains(&self.max_workers) {
                     return Err("사용할 PC 수는 1~64대여야 합니다".into());
                 }
-                // Leave work in the shared queue so faster machines can help.
-                ((span + self.max_workers as i64 * 8 - 1) / (self.max_workers as i64 * 8)).clamp(1, 120)
+                // Keep several rounds of work without restarting the CLI every few frames.
+                let chunks = self.max_workers as i64 * 4;
+                ((span + chunks - 1) / chunks).clamp(48, 240).min(span)
             }
             Distribution::Frames => self.chunk_frames,
             Distribution::Percent => {
@@ -299,7 +300,8 @@ mod tests {
     #[test]
     fn distribution_supports_auto_frames_and_percent() {
         let mut settings = Settings { max_workers: 3, range_start: 100, range_end: 1000, ..Settings::default() };
-        assert_eq!(settings.effective_chunk_frames(1200).unwrap(), 38);
+        assert_eq!(settings.effective_chunk_frames(1200).unwrap(), 75);
+        assert_eq!(Settings { range_end: 0, ..settings.clone() }.effective_chunk_frames(settings.range_start + 45).unwrap(), 45);
         settings.distribution = Distribution::Frames;
         settings.chunk_frames = 240;
         assert_eq!(settings.effective_chunk_frames(1200).unwrap(), 240);

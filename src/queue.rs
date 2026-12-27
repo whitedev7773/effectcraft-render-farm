@@ -168,7 +168,7 @@ impl App {
             self.queue_workers = workers;
         }
         self.last_error.clear();
-        farm::begin_render(&self.config(), job, &self.state);
+        farm::begin_render(&self.config(), job, &self.state, &self.stop);
     }
 
     fn poll_queue_connections(&mut self) {
@@ -659,7 +659,7 @@ mod tests {
             }
             stop.store(true, Ordering::Relaxed);
         });
-        app.spawn_worker(app.config());
+        app.spawn_worker(app.config(), None);
         server.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.worker_active.load(Ordering::Relaxed) && Instant::now() < deadline {
